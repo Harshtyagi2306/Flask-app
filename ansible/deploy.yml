@@ -1,0 +1,89 @@
+---
+- name: Deploy Task Tracker
+  hosts: task_tracker
+  become: true
+  gather_facts: false
+  vars:
+    app_directory: "{{ lookup('env', 'DEPLOY_APP_DIRECTORY') | default('/opt/task-tracker', true) }}"
+    app_port: "{{ lookup('env', 'DEPLOY_APP_PORT') | default('8080', true) }}"
+    web_image: "{{ lookup('env', 'DEPLOY_WEB_IMAGE') }}"
+    api_image: "{{ lookup('env', 'DEPLOY_API_IMAGE') }}"
+    postgres_db: "{{ lookup('env', 'DEPLOY_POSTGRES_DB') | default('tasktracker', true) }}"
+    postgres_user: "{{ lookup('env', 'DEPLOY_POSTGRES_USER') | default('tasktracker', true) }}"
+    postgres_password: "{{ lookup('env', 'DEPLOY_POSTGRES_PASSWORD') }}"
+
+  pre_tasks:
+    - name: Require deployment values
+      ansible.builtin.assert:
+        that:
+          - web_image | length > 0
+          - api_image | length > 0
+          - postgres_password | length > 0
+        fail_msg: Required DEPLOY_WEB_IMAGE, DEPLOY_API_IMAGE, or DEPLOY_POSTGRES_PASSWORD is missing.
+      no_log: true
+
+  tasks:
+    - name: Create application and schema directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - "{{ app_directory }}"
+        - "{{ app_directory }}/db/init"
+
+    - name: Copy production Compose configuration
+      ansible.builtin.copy:
+        src: ../compose.yaml
+        dest: "{{ app_directory }}/compose.yaml"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Copy idempotent database schema
+      ansible.builtin.copy:
+        src: ../db/init/001_schema.sql
+        dest: "{{ app_directory }}/db/init/001_schema.sql"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Write protected runtime configuration
+      ansible.builtin.copy:
+        dest: "{{ app_directory }}/.env"
+        owner: root
+        group: root
+        mode: "0600"
+        content: |
+          WEB_IMAGE={{ web_image }}
+          API_IMAGE={{ api_image }}
+          WEB_PORT={{ app_port }}
+          POSTGRES_DB={{ postgres_db }}
+          POSTGRES_USER={{ postgres_user }}
+          POSTGRES_PASSWORD={{ postgres_password }}
+      no_log: true
+
+    - name: Pull the requested application images
+      ansible.builtin.command:
+        argv: [docker, compose, pull, web, api]
+        chdir: "{{ app_directory }}"
+      changed_when: true
+
+    - name: Start or update the stack
+      ansible.builtin.command:
+        argv: [docker, compose, up, -d, --remove-orphans]
+        chdir: "{{ app_directory }}"
+      changed_when: true
+
+    - name: Verify the browser-facing health endpoint
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ app_port }}/api/health"
+        status_code: 200
+        return_content: true
+      register: health_result
+      until: health_result.status == 200
+      retries: 12
+      delay: 5
+

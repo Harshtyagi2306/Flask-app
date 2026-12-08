@@ -1,0 +1,10 @@
+Dockerfile
+.dockerignore
+tests/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.git
+.gitignore
+

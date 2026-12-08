@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Task Tracker</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main>
+    <h1>Task Tracker</h1>
+    <p class="intro">Add a task, then mark it complete when you are done.</p>
+    <form id="task-form">
+      <label for="task-title">New task</label>
+      <div class="form-row">
+        <input id="task-title" name="title" maxlength="200" required placeholder="For example: Learn Docker">
+        <button type="submit">Add task</button>
+      </div>
+    </form>
+    <p id="error" class="error" role="alert" hidden></p>
+    <p id="empty" class="empty" hidden>No tasks yet. Add your first one above.</p>
+    <ul id="task-list" aria-live="polite"></ul>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>
+

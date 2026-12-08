@@ -1,0 +1,139 @@
+name: CI and CD
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: api/requirements-dev.txt
+      - run: pip install -r api/requirements-dev.txt
+      - name: Run API unit tests
+        working-directory: api
+        run: pytest -q
+
+  integration-test:
+    needs: unit-tests
+    runs-on: ubuntu-latest
+    env:
+      WEB_IMAGE: task-tracker-web:ci
+      API_IMAGE: task-tracker-api:ci
+      WEB_PORT: "18080"
+      POSTGRES_DB: tasktracker_ci
+      POSTGRES_USER: tasktracker_ci
+      POSTGRES_PASSWORD: ci-only-password
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start all three services
+        run: docker compose -f compose.yaml -f compose.dev.yaml up -d --build --wait
+      - name: Check health and create and retrieve a task through Nginx
+        run: |
+          curl --fail --show-error http://localhost:18080/api/health
+          curl --fail --show-error -X POST http://localhost:18080/api/tasks \
+            -H 'Content-Type: application/json' \
+            -d '{"title":"CI integration task"}' > /tmp/created-task.json
+          curl --fail --show-error http://localhost:18080/api/tasks > /tmp/tasks.json
+          python3 -c "import json; tasks=json.load(open('/tmp/tasks.json')); assert any(t['title'] == 'CI integration task' for t in tasks)"
+      - name: Print service state and logs after failure
+        if: failure()
+        run: |
+          docker compose -f compose.yaml -f compose.dev.yaml ps
+          docker compose -f compose.yaml -f compose.dev.yaml logs --no-color
+      - name: Remove temporary CI stack
+        if: always()
+        run: docker compose -f compose.yaml -f compose.dev.yaml down -v
+
+  publish-web:
+    needs: integration-test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.reference.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - id: reference
+        env:
+          REPOSITORY: ${{ vars.WEB_IMAGE_REPOSITORY }}
+        run: echo "image=${REPOSITORY}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./web
+          push: true
+          tags: ${{ steps.reference.outputs.image }}
+
+  publish-api:
+    needs: integration-test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.reference.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - id: reference
+        env:
+          REPOSITORY: ${{ vars.API_IMAGE_REPOSITORY }}
+        run: echo "image=${REPOSITORY}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./api
+          push: true
+          tags: ${{ steps.reference.outputs.image }}
+
+  deploy:
+    needs: [publish-web, publish-api]
+    if: vars.ENABLE_DEPLOYMENT == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: task-tracker-production-${{ vars.DEPLOY_HOST }}
+      cancel-in-progress: false
+    env:
+      ANSIBLE_HOST_KEY_CHECKING: "True"
+      DEPLOY_WEB_IMAGE: ${{ needs.publish-web.outputs.image }}
+      DEPLOY_API_IMAGE: ${{ needs.publish-api.outputs.image }}
+      DEPLOY_POSTGRES_PASSWORD: ${{ secrets.DEPLOY_POSTGRES_PASSWORD }}
+      DEPLOY_POSTGRES_DB: ${{ vars.DEPLOY_POSTGRES_DB }}
+      DEPLOY_POSTGRES_USER: ${{ vars.DEPLOY_POSTGRES_USER }}
+      DEPLOY_APP_DIRECTORY: ${{ vars.DEPLOY_APP_DIRECTORY }}
+      DEPLOY_APP_PORT: ${{ vars.DEPLOY_APP_PORT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ansible
+        run: pipx install ansible-core
+      - name: Configure verified SSH identity and inventory
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ vars.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ vars.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ vars.DEPLOY_PORT }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+          printf '[task_tracker]\nserver ansible_host=%s ansible_user=%s ansible_port=%s ansible_ssh_private_key_file=%s/.ssh/deploy_key\n' \
+            "$DEPLOY_HOST" "$DEPLOY_USER" "$DEPLOY_PORT" "$HOME" > /tmp/inventory.ini
+      - name: Deploy the exact SHA-tagged images
+        run: ansible-playbook -i /tmp/inventory.ini ansible/deploy.yml
+
